@@ -34,34 +34,114 @@ bool nextIdAfter(std::uint64_t current, std::uint64_t& next) {
 bool replaceFile(const std::filesystem::path& temporary,
                  const std::filesystem::path& destination,
                  std::string& error) {
-    std::error_code ec;
-    std::filesystem::rename(temporary, destination, ec);
-    if (!ec) {
-        return true;
-    }
+    std::filesystem::path backup = destination;
+    backup += ".bak";
 
-    const std::filesystem::path backup = destination.string() + ".bak";
-    std::error_code backupError;
-    std::filesystem::rename(destination, backup, backupError);
-    if (backupError) {
-        error = "Unable to replace the data file: " + ec.message();
+    std::error_code ec;
+    const bool destinationExists = std::filesystem::exists(destination, ec);
+    if (ec) {
+        error = "Unable to check the current data file: " + ec.message();
+        return false;
+    }
+    const bool backupExists = std::filesystem::exists(backup, ec);
+    if (ec) {
+        error = "Unable to check the backup data file: " + ec.message();
         return false;
     }
 
-    ec.clear();
+    if (!destinationExists) {
+        if (backupExists) {
+            error = "The main data file is missing while a backup exists; load the data "
+                "before saving to avoid replacing recoverable records.";
+            return false;
+        }
+        std::filesystem::rename(temporary, destination, ec);
+        if (ec) {
+            error = "Unable to install the new data file: " + ec.message();
+            return false;
+        }
+        return true;
+    }
+
+    if (backupExists) {
+        if (!std::filesystem::is_regular_file(backup, ec) || ec) {
+            error = "The existing backup path is not a regular file; refusing to remove it.";
+            return false;
+        }
+        if (!std::filesystem::remove(backup, ec) || ec) {
+            error = "Unable to remove the previous backup before saving: " + ec.message();
+            return false;
+        }
+    }
+
+    std::filesystem::rename(destination, backup, ec);
+    if (ec) {
+        error = "Unable to preserve the current data file as a backup: " + ec.message();
+        return false;
+    }
+
     std::filesystem::rename(temporary, destination, ec);
     if (ec) {
         std::error_code restoreError;
         std::filesystem::rename(backup, destination, restoreError);
         error = "Unable to save the data file: " + ec.message();
         if (restoreError) {
-            error += "; restoring the previous data file also failed: "
+            error += "; the previous data remains in the backup, but restoring it also failed: "
                 + restoreError.message();
         }
         return false;
     }
 
-    std::filesystem::remove(backup, backupError);
+    return true;
+}
+
+bool restoreBackup(const std::filesystem::path& backup,
+                   const std::filesystem::path& destination,
+                   bool replaceExisting,
+                   std::string& error) {
+    std::filesystem::path temporary = destination;
+    temporary += ".restore.tmp";
+
+    std::error_code ec;
+    const bool temporaryExists = std::filesystem::exists(temporary, ec);
+    if (ec) {
+        error = "Unable to check the recovery temporary file: " + ec.message();
+        return false;
+    }
+    if (temporaryExists) {
+        if (!std::filesystem::is_regular_file(temporary, ec) || ec
+            || !std::filesystem::remove(temporary, ec) || ec) {
+            error = "Unable to clear the previous recovery temporary file.";
+            return false;
+        }
+    }
+
+    std::filesystem::copy_file(backup, temporary, ec);
+    if (ec) {
+        error = "Unable to copy the valid backup to a recovery file: " + ec.message();
+        return false;
+    }
+
+    if (replaceExisting) {
+        ec.clear();
+        std::filesystem::remove(destination, ec);
+        if (ec) {
+            error = "Unable to replace the corrupted main data file: " + ec.message();
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            return false;
+        }
+    }
+
+    ec.clear();
+    std::filesystem::rename(temporary, destination, ec);
+    if (ec) {
+        error = "Unable to install the recovered data file: " + ec.message()
+            + "; the valid backup has been preserved.";
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        return false;
+    }
     return true;
 }
 
@@ -71,18 +151,94 @@ BankingSystem::BankingSystem(std::filesystem::path dataFile)
     : dataFile_(std::move(dataFile)) {}
 
 bool BankingSystem::load(std::string& error) {
+    std::filesystem::path backupFile = dataFile_;
+    backupFile += ".bak";
+
     std::error_code existsError;
-    const bool exists = std::filesystem::exists(dataFile_, existsError);
+    const bool mainExists = std::filesystem::exists(dataFile_, existsError);
     if (existsError) {
         error = "Unable to check the data file: " + existsError.message();
         return false;
     }
-    if (!exists) {
+    const bool backupExists = std::filesystem::exists(backupFile, existsError);
+    if (existsError) {
+        error = "Unable to check the backup data file: " + existsError.message();
+        return false;
+    }
+
+    if (!mainExists && !backupExists) {
         error.clear();
         return true;
     }
 
-    std::ifstream input(dataFile_);
+    CustomerMap loadedCustomers;
+    AccountMap loadedAccounts;
+    TransactionMap loadedTransactions;
+    std::string mainError;
+
+    if (mainExists && readFile(dataFile_, loadedCustomers, loadedAccounts,
+                               loadedTransactions, mainError)) {
+        // The main file is valid; a backup, if present, is only a recovery copy.
+    } else {
+        if (mainExists && !backupExists) {
+            error = "The main data file could not be loaded, and no backup is available: "
+                + mainError;
+            return false;
+        }
+        if (!backupExists) {
+            error.clear();
+            return true;
+        }
+
+        std::string backupError;
+        loadedCustomers.clear();
+        loadedAccounts.clear();
+        loadedTransactions.clear();
+        if (!readFile(backupFile, loadedCustomers, loadedAccounts,
+                      loadedTransactions, backupError)) {
+            error = (mainExists ? "The main data file is invalid (" + mainError
+                                + "); the backup is also invalid: "
+                                : "The main data file is missing; the backup is invalid: ")
+                + backupError;
+            return false;
+        }
+
+        if (!restoreBackup(backupFile, dataFile_, mainExists, error)) {
+            return false;
+        }
+    }
+
+    CustomerId maxCustomerId = loadedCustomers.empty() ? 0 : loadedCustomers.rbegin()->first;
+    AccountId maxAccountId = loadedAccounts.empty() ? 0 : loadedAccounts.rbegin()->first;
+    TransactionId maxTransactionId = loadedTransactions.empty()
+        ? 0
+        : loadedTransactions.rbegin()->first;
+    CustomerId nextCustomer = 0;
+    AccountId nextAccount = 0;
+    TransactionId nextTransaction = 0;
+    if (!nextIdAfter(maxCustomerId, nextCustomer)
+        || !nextIdAfter(maxAccountId, nextAccount)
+        || !nextIdAfter(maxTransactionId, nextTransaction)) {
+        error = "The data file exhausted an identifier range.";
+        return false;
+    }
+
+    customers_ = std::move(loadedCustomers);
+    accounts_ = std::move(loadedAccounts);
+    transactions_ = std::move(loadedTransactions);
+    nextCustomerId_ = nextCustomer;
+    nextAccountId_ = nextAccount;
+    nextTransactionId_ = nextTransaction;
+    error.clear();
+    return true;
+}
+
+bool BankingSystem::readFile(const std::filesystem::path& file,
+                             CustomerMap& customers,
+                             AccountMap& accounts,
+                             TransactionMap& transactions,
+                             std::string& error) const {
+    std::ifstream input(file);
     if (!input) {
         error = "Unable to open the data file for reading.";
         return false;
@@ -94,26 +250,18 @@ bool BankingSystem::load(std::string& error) {
         return false;
     }
 
-    CustomerMap loadedCustomers;
-    AccountMap loadedAccounts;
-    TransactionMap loadedTransactions;
     std::size_t count = 0;
-
     if (!(input >> header) || header != "CUSTOMERS" || !readCount(input, count)) {
         error = "The customer section in the data file is invalid.";
         return false;
     }
-    CustomerId maxCustomerId = 0;
     for (std::size_t index = 0; index < count; ++index) {
         Customer customer;
         if (!(input >> customer.id >> std::quoted(customer.name) >> std::quoted(customer.email))
             || customer.id == 0 || customer.name.empty() || customer.email.empty()
-            || !loadedCustomers.emplace(customer.id, customer).second) {
+            || !customers.emplace(customer.id, customer).second) {
             error = "The data file contains an invalid or duplicate customer record.";
             return false;
-        }
-        if (customer.id > maxCustomerId) {
-            maxCustomerId = customer.id;
         }
     }
 
@@ -121,21 +269,17 @@ bool BankingSystem::load(std::string& error) {
         error = "The account section in the data file is invalid.";
         return false;
     }
-    AccountId maxAccountId = 0;
     for (std::size_t index = 0; index < count; ++index) {
         Account account;
         if (!(input >> account.id >> account.customerId >> account.balanceCents)
             || account.id == 0 || account.customerId == 0 || account.balanceCents < 0
-            || !loadedAccounts.emplace(account.id, account).second) {
+            || !accounts.emplace(account.id, account).second) {
             error = "The data file contains an invalid or duplicate account record.";
             return false;
         }
-        if (loadedCustomers.count(account.customerId) == 0) {
+        if (customers.count(account.customerId) == 0) {
             error = "The data file contains an account with no matching customer.";
             return false;
-        }
-        if (account.id > maxAccountId) {
-            maxAccountId = account.id;
         }
     }
 
@@ -143,7 +287,6 @@ bool BankingSystem::load(std::string& error) {
         error = "The transaction section in the data file is invalid.";
         return false;
     }
-    TransactionId maxTransactionId = 0;
     for (std::size_t index = 0; index < count; ++index) {
         Transaction transaction;
         std::string type;
@@ -166,22 +309,19 @@ bool BankingSystem::load(std::string& error) {
             return false;
         }
         if (transaction.id == 0 || transaction.timestamp < 0
-            || loadedAccounts.count(transaction.accountId) == 0
+            || accounts.count(transaction.accountId) == 0
             || transaction.amountCents <= 0 || transaction.balanceAfterCents < 0
-            || !loadedTransactions.emplace(transaction.id, transaction).second) {
+            || !transactions.emplace(transaction.id, transaction).second) {
             error = "The data file contains an invalid or duplicate transaction record.";
             return false;
         }
         const bool isTransfer = transaction.type == TransactionType::transferOut
             || transaction.type == TransactionType::transferIn;
         if ((isTransfer && (transaction.relatedAccountId == 0
-                            || loadedAccounts.count(transaction.relatedAccountId) == 0))
+                            || accounts.count(transaction.relatedAccountId) == 0))
             || (!isTransfer && transaction.relatedAccountId != 0)) {
             error = "The data file contains an invalid transaction account reference.";
             return false;
-        }
-        if (transaction.id > maxTransactionId) {
-            maxTransactionId = transaction.id;
         }
     }
 
@@ -190,22 +330,18 @@ bool BankingSystem::load(std::string& error) {
         return false;
     }
 
-    CustomerId nextCustomer = 0;
-    AccountId nextAccount = 0;
-    TransactionId nextTransaction = 0;
-    if (!nextIdAfter(maxCustomerId, nextCustomer)
-        || !nextIdAfter(maxAccountId, nextAccount)
-        || !nextIdAfter(maxTransactionId, nextTransaction)) {
+    const CustomerId maxCustomerId = customers.empty() ? 0 : customers.rbegin()->first;
+    const AccountId maxAccountId = accounts.empty() ? 0 : accounts.rbegin()->first;
+    const TransactionId maxTransactionId = transactions.empty()
+        ? 0
+        : transactions.rbegin()->first;
+    if (maxCustomerId == std::numeric_limits<CustomerId>::max()
+        || maxAccountId == std::numeric_limits<AccountId>::max()
+        || maxTransactionId == std::numeric_limits<TransactionId>::max()) {
         error = "The data file exhausted an identifier range.";
         return false;
     }
 
-    customers_ = std::move(loadedCustomers);
-    accounts_ = std::move(loadedAccounts);
-    transactions_ = std::move(loadedTransactions);
-    nextCustomerId_ = nextCustomer;
-    nextAccountId_ = nextAccount;
-    nextTransactionId_ = nextTransaction;
     error.clear();
     return true;
 }

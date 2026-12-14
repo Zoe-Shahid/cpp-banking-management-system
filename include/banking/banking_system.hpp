@@ -76,6 +76,11 @@ private:
               const AccountMap& accounts,
               const TransactionMap& transactions,
               std::string& error) const;
+    bool readFile(const std::filesystem::path& file,
+                  CustomerMap& customers,
+                  AccountMap& accounts,
+                  TransactionMap& transactions,
+                  std::string& error) const;
     bool commit(CustomerMap customers,
                 AccountMap accounts,
                 TransactionMap transactions,
