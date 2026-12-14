@@ -1,0 +1,6 @@
+/build/
+/build-*/
+/.build/
+bank-data.db
+bank-data.db.tmp
+bank-data.db.bak
