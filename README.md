@@ -48,9 +48,18 @@ This project is intended for learning and portfolio demonstration. It is not con
 
 ## Build
 
-Run these commands from the repository root:
+Run these commands from the repository root.
 
-```sh
+Linux or WSL (Bash):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --config Release --parallel
+```
+
+Windows (PowerShell):
+
+```powershell
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build --config Release --parallel
 ```
@@ -63,16 +72,23 @@ The current CMake configuration does not define `install()` rules, so CMake does
 
 ## Run the application
 
-Run the executable from the repository root so the default database is created there:
+Run the executable from the repository root so the default database is created there.
 
-```sh
-# Linux or macOS, single-configuration generator
+Linux or macOS, single-configuration generator (Bash):
+
+```bash
 ./build/banking-system
+```
 
-# Windows, single-configuration generator
+Windows, single-configuration generator (PowerShell):
+
+```powershell
 .\build\banking-system.exe
+```
 
-# Windows, Visual Studio multi-configuration generator
+Windows, Visual Studio multi-configuration generator (PowerShell):
+
+```powershell
 .\build\Release\banking-system.exe
 ```
 
@@ -80,9 +96,19 @@ The interactive menu provides customer registration, account creation, deposits,
 
 ## Run tests
 
-Configure with testing enabled, build, and run CTest from the repository root:
+Configure with testing enabled, build, and run CTest from the repository root.
 
-```sh
+Linux or WSL (Bash):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Windows (PowerShell):
+
+```powershell
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
