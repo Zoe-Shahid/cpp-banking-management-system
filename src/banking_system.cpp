@@ -469,6 +469,33 @@ std::optional<CustomerId> BankingSystem::createCustomer(std::string name,
     return customer.id;
 }
 
+bool BankingSystem::updateCustomer(CustomerId customerId,
+                                   std::string name,
+                                   std::string email,
+                                   std::string& error) {
+    const auto existing = customers_.find(customerId);
+    if (existing == customers_.end()) {
+        error = "Customer was not found.";
+        return false;
+    }
+    if (name.find_first_not_of(" \t\r\n") == std::string::npos) {
+        error = "Customer name cannot be empty.";
+        return false;
+    }
+    if (email.find_first_not_of(" \t\r\n") == std::string::npos) {
+        error = "Customer email cannot be empty.";
+        return false;
+    }
+
+    CustomerMap customers = customers_;
+    customers[customerId] = Customer{customerId, std::move(name), std::move(email)};
+    if (!commit(std::move(customers), accounts_, transactions_, error)) {
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
 std::optional<AccountId> BankingSystem::openAccount(CustomerId customerId,
                                                     std::string& error) {
     if (customers_.count(customerId) == 0) {

@@ -52,6 +52,10 @@ public:
     std::optional<CustomerId> createCustomer(std::string name,
                                               std::string email,
                                               std::string& error);
+    bool updateCustomer(CustomerId customerId,
+                        std::string name,
+                        std::string email,
+                        std::string& error);
     std::optional<AccountId> openAccount(CustomerId customerId, std::string& error);
     bool deposit(AccountId accountId, Cents amountCents, std::string& error);
     bool withdraw(AccountId accountId, Cents amountCents, std::string& error);

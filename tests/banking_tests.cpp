@@ -139,6 +139,94 @@ void testAccountOperationsAndPersistence() {
     }
 }
 
+void testCustomerUpdatesPreserveRelatedData() {
+    const TemporaryDirectory temporaryDirectory;
+    const auto dataFile = temporaryDirectory.path() / "bank.db";
+    std::string error;
+    banking::BankingSystem system{dataFile};
+    check(system.load(error), "customer-update test starts with an empty bank");
+
+    const auto customerId = system.createCustomer("Nadia Ali", "nadia@example.test", error);
+    if (!customerId) {
+        check(false, "customer-update fixture customer is created");
+        return;
+    }
+    const auto firstAccountId = system.openAccount(*customerId, error);
+    const auto secondAccountId = system.openAccount(*customerId, error);
+    if (!firstAccountId || !secondAccountId
+        || !system.deposit(*firstAccountId, 10000, error)
+        || !system.transfer(*firstAccountId, *secondAccountId, 2500, error)) {
+        check(false, "customer-update fixture accounts and transaction history are created");
+        return;
+    }
+
+    check(system.updateCustomer(*customerId, "Nadia Rahman", "nadia@example.test", error),
+          "customer name can be updated");
+    auto customer = system.findCustomer(*customerId);
+    check(customer && customer->id == *customerId && customer->name == "Nadia Rahman"
+              && customer->email == "nadia@example.test",
+          "name update preserves the customer ID and email");
+
+    check(system.updateCustomer(*customerId, "Nadia Rahman", "nadia.rahman@example.test", error),
+          "customer email can be updated");
+    customer = system.findCustomer(*customerId);
+    check(customer && customer->id == *customerId && customer->name == "Nadia Rahman"
+              && customer->email == "nadia.rahman@example.test",
+          "email update preserves the customer ID and name");
+
+    check(!system.updateCustomer(999, "Unknown Customer", "unknown@example.test", error)
+              && error == "Customer was not found.",
+          "updating a nonexistent customer is rejected clearly");
+    check(!system.updateCustomer(*customerId, " \t ", "valid@example.test", error),
+          "blank customer name is rejected");
+    check(!system.updateCustomer(*customerId, "Nadia Rahman", " \t ", error),
+          "blank customer email is rejected");
+
+    const auto firstAccount = system.findAccount(*firstAccountId);
+    const auto secondAccount = system.findAccount(*secondAccountId);
+    const auto firstHistory = system.recentTransactions(*firstAccountId);
+    const auto secondHistory = system.recentTransactions(*secondAccountId);
+    check(firstAccount && firstAccount->customerId == *customerId
+              && firstAccount->balanceCents == 7500
+              && secondAccount && secondAccount->customerId == *customerId
+              && secondAccount->balanceCents == 2500,
+          "customer update preserves both account relationships and balances");
+    check(firstHistory.size() == 2 && firstHistory[0].type == banking::TransactionType::transferOut
+              && firstHistory[1].type == banking::TransactionType::deposit
+              && secondHistory.size() == 1
+              && secondHistory[0].type == banking::TransactionType::transferIn,
+          "customer update preserves transaction histories");
+
+    const std::string savedData = readTextFile(dataFile);
+    banking::BankingSystem reloaded{dataFile};
+    check(reloaded.load(error), "updated customer database reloads successfully");
+    customer = reloaded.findCustomer(*customerId);
+    check(customer && customer->name == "Nadia Rahman"
+              && customer->email == "nadia.rahman@example.test",
+          "updated name and email persist after reload");
+    const auto reloadedFirstAccount = reloaded.findAccount(*firstAccountId);
+    const auto reloadedSecondAccount = reloaded.findAccount(*secondAccountId);
+    check(reloadedFirstAccount && reloadedFirstAccount->customerId == *customerId
+              && reloadedSecondAccount && reloadedSecondAccount->customerId == *customerId
+              && reloaded.recentTransactions(*firstAccountId).size() == 2
+              && reloaded.recentTransactions(*secondAccountId).size() == 1,
+          "account links and transaction histories persist after customer update");
+
+    const auto blockedTemporaryFile = std::filesystem::path(dataFile.string() + ".tmp");
+    std::error_code ec;
+    const bool blockerCreated = std::filesystem::create_directory(blockedTemporaryFile, ec);
+    check(blockerCreated && !ec, "directory blocks the customer-update save file");
+    check(!reloaded.updateCustomer(*customerId, "Unsaved Name", "unsaved@example.test", error)
+              && !error.empty(),
+          "customer update reports a storage failure");
+    customer = reloaded.findCustomer(*customerId);
+    check(customer && customer->name == "Nadia Rahman"
+              && customer->email == "nadia.rahman@example.test",
+          "failed customer save leaves in-memory customer details unchanged");
+    check(readTextFile(dataFile) == savedData,
+          "failed customer save leaves persisted database unchanged");
+}
+
 void testInvalidOperationsDoNotChangeBalances() {
     const TemporaryDirectory temporaryDirectory;
     const auto dataFile = temporaryDirectory.path() / "bank.db";
@@ -526,6 +614,7 @@ void testBothSemanticallyInvalidFilesAreRejected() {
 
 int main() {
     testAccountOperationsAndPersistence();
+    testCustomerUpdatesPreserveRelatedData();
     testInvalidOperationsDoNotChangeBalances();
     testRecoveryWhenMainFileIsMissing();
     testRecoveryWhenMainFileIsCorrupted();

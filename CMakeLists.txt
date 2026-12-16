@@ -36,4 +36,10 @@ if(BUILD_TESTING)
     endif()
 
     add_test(NAME banking-unit COMMAND banking-tests)
+    add_test(
+        NAME banking-customer-viewing-cli
+        COMMAND ${CMAKE_COMMAND}
+            -DPROGRAM=$<TARGET_FILE:banking-system>
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/customer_viewing_cli_test.cmake
+    )
 endif()

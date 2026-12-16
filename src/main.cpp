@@ -108,7 +108,47 @@ void printMenu() {
               << "5. Transfer funds\n"
               << "6. List accounts\n"
               << "7. View recent account transactions\n"
+              << "8. List customers\n"
+              << "9. Search customer by ID\n"
+              << "10. Update customer details\n"
               << "0. Exit\n";
+}
+
+void printCustomerDetails(const banking::BankingSystem& system,
+                          const banking::Customer& customer) {
+    std::cout << "\nCustomer Details\n"
+              << "Customer ID: " << customer.id << '\n'
+              << "Full name: " << customer.name << '\n'
+              << "Email address: " << customer.email << '\n'
+              << "Accounts\n";
+
+    bool hasAccounts = false;
+    for (const banking::Account& account : system.accounts()) {
+        if (account.customerId != customer.id) {
+            continue;
+        }
+        hasAccounts = true;
+        std::cout << "Account " << account.id << " | Balance ";
+        printMoney(account.balanceCents);
+        std::cout << '\n';
+    }
+    if (!hasAccounts) {
+        std::cout << "This customer has no accounts.\n";
+    }
+}
+
+void printCustomers(const banking::BankingSystem& system) {
+    const auto customers = system.customers();
+    if (customers.empty()) {
+        std::cout << "No customers are registered.\n";
+        return;
+    }
+
+    std::cout << "\nRegistered Customers\n";
+    for (const banking::Customer& customer : customers) {
+        std::cout << "Customer " << customer.id << " | " << customer.name
+                  << " | " << customer.email << '\n';
+    }
 }
 
 void printAccounts(const banking::BankingSystem& system) {
@@ -178,7 +218,7 @@ int main() {
         const char* end = begin + choiceText.size();
         const auto parsed = std::from_chars(begin, end, choice);
         if (choiceText.empty() || parsed.ec != std::errc{} || parsed.ptr != end) {
-            std::cout << "Choose a menu number from 0 to 7.\n";
+            std::cout << "Choose a menu number from 0 to 10.\n";
             continue;
         }
 
@@ -263,8 +303,46 @@ int main() {
                 }
                 std::cout << " | Unix time " << transaction.timestamp << '\n';
             }
+        } else if (choice == 8) {
+            printCustomers(system);
+        } else if (choice == 9) {
+            std::uint64_t customerId = 0;
+            if (!readId("Customer ID: ", customerId)) {
+                break;
+            }
+            if (customerId == 0) {
+                continue;
+            }
+            const auto customer = system.findCustomer(customerId);
+            if (!customer.has_value()) {
+                std::cout << "Customer was not found.\n";
+                continue;
+            }
+            printCustomerDetails(system, *customer);
+        } else if (choice == 10) {
+            std::uint64_t customerId = 0;
+            std::string name;
+            std::string email;
+            if (!readId("Customer ID: ", customerId)) {
+                break;
+            }
+            if (customerId == 0) {
+                continue;
+            }
+            if (!system.findCustomer(customerId).has_value()) {
+                std::cout << "Customer was not found.\n";
+                continue;
+            }
+            if (!readLine("New full name: ", name) || !readLine("New email address: ", email)) {
+                break;
+            }
+            if (!system.updateCustomer(customerId, name, email, error)) {
+                std::cout << "Customer update failed: " << error << '\n';
+            } else {
+                std::cout << "Customer details updated.\n";
+            }
         } else {
-            std::cout << "Choose a menu number from 0 to 7.\n";
+            std::cout << "Choose a menu number from 0 to 10.\n";
         }
     }
 
