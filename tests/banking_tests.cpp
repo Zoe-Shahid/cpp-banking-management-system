@@ -58,6 +58,29 @@ std::string readTextFile(const std::filesystem::path& path) {
     return contents.str();
 }
 
+std::string makeDatabase(const std::string& accountRows,
+                         std::size_t accountCount,
+                         const std::string& transactionRows,
+                         std::size_t transactionCount) {
+    return "BANKING_SYSTEM 1\n"
+        "CUSTOMERS 1\n"
+        "1 \"Integrity Test\" \"integrity@example.test\"\n"
+        "ACCOUNTS " + std::to_string(accountCount) + "\n"
+        + accountRows
+        + "TRANSACTIONS " + std::to_string(transactionCount) + "\n"
+        + transactionRows;
+}
+
+void checkHistoryRejected(const std::string& description, const std::string& database) {
+    const TemporaryDirectory temporaryDirectory;
+    const auto dataFile = temporaryDirectory.path() / "bank.db";
+    check(writeTextFile(dataFile, database), description + ": fixture is written");
+
+    std::string error;
+    banking::BankingSystem system{dataFile};
+    check(!system.load(error) && !error.empty(), description);
+}
+
 void testAccountOperationsAndPersistence() {
     const TemporaryDirectory temporaryDirectory;
     const auto dataFile = temporaryDirectory.path() / "bank.db";
@@ -377,6 +400,128 @@ void testPreviouslySavedFormatRemainsCompatible() {
           "legacy customer and account fields remain intact");
 }
 
+void testSemanticReplayAcceptsValidHistories() {
+    const TemporaryDirectory temporaryDirectory;
+    const auto dataFile = temporaryDirectory.path() / "bank.db";
+    const std::string depositWithdrawal = makeDatabase(
+        "1 1 750\n", 1,
+        "1 100 DEPOSIT 1 0 1000 1000\n"
+        "2 101 WITHDRAWAL 1 0 250 750\n", 2);
+    check(writeTextFile(dataFile, depositWithdrawal),
+          "valid deposit and withdrawal history fixture is written");
+    std::string error;
+    banking::BankingSystem bank{dataFile};
+    check(bank.load(error), "valid deposit and withdrawal history passes replay");
+    const auto account = bank.findAccount(1);
+    check(account && account->balanceCents == 750,
+          "replay produces the saved deposit and withdrawal balance");
+
+    const auto transferFile = temporaryDirectory.path() / "transfers.db";
+    const std::string repeatedTransfers = makeDatabase(
+        "1 1 800\n2 1 200\n", 2,
+        "1 499 DEPOSIT 1 0 1000 1000\n"
+        "2 500 TRANSFER_OUT 1 2 100 900\n"
+        "3 500 TRANSFER_IN 2 1 100 100\n"
+        "4 500 TRANSFER_OUT 1 2 100 800\n"
+        "5 500 TRANSFER_IN 2 1 100 200\n", 5);
+    check(writeTextFile(transferFile, repeatedTransfers),
+          "valid repeated-transfer history fixture is written");
+    banking::BankingSystem transfers{transferFile};
+    check(transfers.load(error), "matching consecutive transfer pairs pass replay");
+    const auto source = transfers.findAccount(1);
+    const auto destination = transfers.findAccount(2);
+    check(source && destination && source->balanceCents == 800
+              && destination->balanceCents == 200,
+          "two identical transfers are replayed as distinct pairs");
+}
+
+void testSemanticReplayRejectsInconsistentRecords() {
+    checkHistoryRejected("saved account balance disagrees with the transaction history",
+        makeDatabase("1 1 99\n", 1,
+                     "1 100 DEPOSIT 1 0 100 100\n", 1));
+    checkHistoryRejected("transaction balanceAfterCents disagrees with replay",
+        makeDatabase("1 1 100\n", 1,
+                     "1 100 DEPOSIT 1 0 100 99\n", 1));
+    checkHistoryRejected("withdrawal exceeds the available balance",
+        makeDatabase("1 1 0\n", 1,
+                     "1 100 WITHDRAWAL 1 0 100 0\n", 1));
+    checkHistoryRejected("transfer-out is missing its transfer-in record",
+        makeDatabase("1 1 100\n2 1 0\n", 2,
+                     "1 100 DEPOSIT 1 0 200 200\n"
+                     "2 101 TRANSFER_OUT 1 2 100 100\n", 2));
+    checkHistoryRejected("transfer-in is missing its transfer-out record",
+        makeDatabase("1 1 0\n2 1 100\n", 2,
+                     "1 101 TRANSFER_IN 2 1 100 100\n", 1));
+    checkHistoryRejected("transfer pair amounts do not match",
+        makeDatabase("1 1 100\n2 1 99\n", 2,
+                     "1 100 DEPOSIT 1 0 200 200\n"
+                     "2 101 TRANSFER_OUT 1 2 100 100\n"
+                     "3 101 TRANSFER_IN 2 1 99 99\n", 3));
+    checkHistoryRejected("transfer pair account references are not reciprocal",
+        makeDatabase("1 1 100\n2 1 0\n3 1 100\n", 3,
+                     "1 100 DEPOSIT 1 0 200 200\n"
+                     "2 101 TRANSFER_OUT 1 2 100 100\n"
+                     "3 101 TRANSFER_IN 3 1 100 100\n", 3));
+    checkHistoryRejected("transfer pair timestamps do not match",
+        makeDatabase("1 1 100\n2 1 100\n", 2,
+                     "1 100 DEPOSIT 1 0 200 200\n"
+                     "2 101 TRANSFER_OUT 1 2 100 100\n"
+                     "3 102 TRANSFER_IN 2 1 100 100\n", 3));
+    checkHistoryRejected("self-transfer records are rejected",
+        makeDatabase("1 1 100\n", 1,
+                     "1 100 DEPOSIT 1 0 200 200\n"
+                     "2 101 TRANSFER_OUT 1 1 100 100\n"
+                     "3 101 TRANSFER_IN 1 1 100 200\n", 3));
+}
+
+void testSemanticInconsistencyUsesOnlyAValidBackup() {
+    const TemporaryDirectory temporaryDirectory;
+    const auto dataFile = temporaryDirectory.path() / "bank.db";
+    const auto backupFile = std::filesystem::path(dataFile.string() + ".bak");
+    const std::string validBackup = makeDatabase(
+        "1 1 750\n", 1,
+        "1 100 DEPOSIT 1 0 1000 1000\n"
+        "2 101 WITHDRAWAL 1 0 250 750\n", 2);
+    const std::string inconsistentMain = makeDatabase(
+        "1 1 751\n", 1,
+        "1 100 DEPOSIT 1 0 1000 1000\n"
+        "2 101 WITHDRAWAL 1 0 250 750\n", 2);
+    check(writeTextFile(backupFile, validBackup), "semantically valid backup fixture is written");
+    check(writeTextFile(dataFile, inconsistentMain),
+          "structurally valid but inconsistent main fixture is written");
+
+    std::string error;
+    banking::BankingSystem recovered{dataFile};
+    check(recovered.load(error), "valid backup is used when main fails semantic replay");
+    const auto account = recovered.findAccount(1);
+    check(account && account->balanceCents == 750,
+          "recovery preserves the consistent balance from the backup");
+    check(readTextFile(dataFile) == validBackup,
+          "main file is replaced by the semantically valid backup");
+}
+
+void testBothSemanticallyInvalidFilesAreRejected() {
+    const TemporaryDirectory temporaryDirectory;
+    const auto dataFile = temporaryDirectory.path() / "bank.db";
+    const auto backupFile = std::filesystem::path(dataFile.string() + ".bak");
+    const std::string inconsistentMain = makeDatabase(
+        "1 1 101\n", 1,
+        "1 100 DEPOSIT 1 0 100 100\n", 1);
+    const std::string inconsistentBackup = makeDatabase(
+        "1 1 100\n", 1,
+        "1 100 DEPOSIT 1 0 100 99\n", 1);
+    check(writeTextFile(dataFile, inconsistentMain), "inconsistent main fixture is written");
+    check(writeTextFile(backupFile, inconsistentBackup), "inconsistent backup fixture is written");
+
+    std::string error;
+    banking::BankingSystem bank{dataFile};
+    check(!bank.load(error) && !error.empty(),
+          "inconsistent main and backup files are both rejected");
+    check(bank.accounts().empty() && readTextFile(dataFile) == inconsistentMain
+              && readTextFile(backupFile) == inconsistentBackup,
+          "failed validation preserves both files and does not load inconsistent balances");
+}
+
 } // namespace
 
 int main() {
@@ -388,6 +533,10 @@ int main() {
     testRepeatedSavesAfterRecovery();
     testStorageFailurePreservesExistingData();
     testPreviouslySavedFormatRemainsCompatible();
+    testSemanticReplayAcceptsValidHistories();
+    testSemanticReplayRejectsInconsistentRecords();
+    testSemanticInconsistencyUsesOnlyAValidBackup();
+    testBothSemanticallyInvalidFilesAreRejected();
     std::cout << checks - failures << '/' << checks << " checks passed.\n";
     return failures == 0 ? 0 : 1;
 }

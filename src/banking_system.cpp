@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <set>
 #include <system_error>
 #include <utility>
@@ -141,6 +142,96 @@ bool restoreBackup(const std::filesystem::path& backup,
         std::error_code ignored;
         std::filesystem::remove(temporary, ignored);
         return false;
+    }
+    return true;
+}
+
+bool isMatchingTransferPair(const Transaction& outgoing,
+                            const Transaction& incoming) {
+    return outgoing.type == TransactionType::transferOut
+        && incoming.type == TransactionType::transferIn
+        && outgoing.id != std::numeric_limits<TransactionId>::max()
+        && incoming.id == outgoing.id + 1
+        && outgoing.accountId != outgoing.relatedAccountId
+        && outgoing.accountId == incoming.relatedAccountId
+        && outgoing.relatedAccountId == incoming.accountId
+        && outgoing.amountCents == incoming.amountCents
+        && outgoing.timestamp == incoming.timestamp;
+}
+
+bool validateTransactionHistory(const std::map<AccountId, Account>& accounts,
+                                const std::map<TransactionId, Transaction>& transactions,
+                                std::string& error) {
+    // Version 1 writes each transfer-out immediately before its transfer-in.
+    // Their consecutive IDs, reciprocal account IDs, amount and timestamp identify
+    // the exact pair, even if two transfers otherwise have identical fields.
+    for (const auto& entry : transactions) {
+        const Transaction& transaction = entry.second;
+        if (transaction.type == TransactionType::transferOut) {
+            if (transaction.id == std::numeric_limits<TransactionId>::max()) {
+                error = "A transfer-out record has no possible matching transfer-in ID.";
+                return false;
+            }
+            const auto incoming = transactions.find(transaction.id + 1);
+            if (incoming == transactions.end()
+                || !isMatchingTransferPair(transaction, incoming->second)) {
+                error = "A transfer-out record has no matching transfer-in record.";
+                return false;
+            }
+        } else if (transaction.type == TransactionType::transferIn) {
+            if (transaction.id <= 1) {
+                error = "A transfer-in record has no possible matching transfer-out ID.";
+                return false;
+            }
+            const auto outgoing = transactions.find(transaction.id - 1);
+            if (outgoing == transactions.end()
+                || !isMatchingTransferPair(outgoing->second, transaction)) {
+                error = "A transfer-in record has no matching transfer-out record.";
+                return false;
+            }
+        }
+    }
+
+    // Accounts are opened at zero in version 1. Replay records in transaction-ID
+    // order, checking each recorded after-balance as well as the saved final value.
+    std::map<AccountId, Cents> calculatedBalances;
+    for (const auto& entry : accounts) {
+        calculatedBalances.emplace(entry.first, 0);
+    }
+
+    for (const auto& entry : transactions) {
+        const Transaction& transaction = entry.second;
+        Cents& balance = calculatedBalances.at(transaction.accountId);
+        switch (transaction.type) {
+        case TransactionType::deposit:
+        case TransactionType::transferIn:
+            if (balance > std::numeric_limits<Cents>::max() - transaction.amountCents) {
+                error = "Transaction history exceeds the supported account balance.";
+                return false;
+            }
+            balance += transaction.amountCents;
+            break;
+        case TransactionType::withdrawal:
+        case TransactionType::transferOut:
+            if (balance < transaction.amountCents) {
+                error = "Transaction history withdraws more than the available balance.";
+                return false;
+            }
+            balance -= transaction.amountCents;
+            break;
+        }
+
+        if (transaction.balanceAfterCents != balance) {
+            error = "A transaction's recorded after-balance does not match its history.";
+            return false;
+        }
+    }
+
+    for (const auto& entry : accounts) {
+        if (calculatedBalances.at(entry.first) != entry.second.balanceCents) {
+            error = "A saved account balance does not match its transaction history.";
+            return false;
+        }
     }
     return true;
 }
@@ -318,7 +409,8 @@ bool BankingSystem::readFile(const std::filesystem::path& file,
         const bool isTransfer = transaction.type == TransactionType::transferOut
             || transaction.type == TransactionType::transferIn;
         if ((isTransfer && (transaction.relatedAccountId == 0
-                            || accounts.count(transaction.relatedAccountId) == 0))
+                            || accounts.count(transaction.relatedAccountId) == 0
+                            || transaction.relatedAccountId == transaction.accountId))
             || (!isTransfer && transaction.relatedAccountId != 0)) {
             error = "The data file contains an invalid transaction account reference.";
             return false;
@@ -327,6 +419,10 @@ bool BankingSystem::readFile(const std::filesystem::path& file,
 
     if (!hasOnlyWhitespaceRemaining(input)) {
         error = "The data file contains unexpected trailing content.";
+        return false;
+    }
+
+    if (!validateTransactionHistory(accounts, transactions, error)) {
         return false;
     }
 
